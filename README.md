@@ -1,5 +1,7 @@
 # 🧪 SQL Server 2025 en Railway — Plantilla de pruebas
 
+[![Deploy on Railway](https://railway.com/button.svg)](https://railway.com/deploy/sql-server-2025-en-1?referralCode=DFuuA2&utm_medium=integration&utm_source=template&utm_campaign=generic)
+
 > ## ⚠️ ESTA PLANTILLA ES PARA ENTORNOS DE PRUEBA
 >
 > **No la uses para producción ni para datos de clientes.**
