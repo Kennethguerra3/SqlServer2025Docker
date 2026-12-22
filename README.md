@@ -4,17 +4,7 @@
 
 **SQL Server 2025 en Railway, listo para producción: backups diarios verificados a Cloudflare R2, apagado seguro, recuperación automática no destructiva y apagado programado para pagar solo las horas de uso.**
 
-Tiene las mismas funciones que la [plantilla de SQL Server 2022](https://github.com/Kennethguerra3/SqlServer2022Docker). La diferencia está en el motor: SQL Server 2025 tiene dos problemas conocidos al correr en Railway, y abajo se explica cómo los trata esta plantilla.
-
----
-
-## 🤔 ¿2022 o 2025?
-
-| Tu caso | Usa |
-|---|---|
-| Necesitas funciones de SQL Server 2025 | **2025** (esta) |
-| Empiezas un proyecto nuevo y quieres el motor más reciente | **2025** (esta) |
-| Tu aplicación ya funciona con 2022 y no necesitas nada de 2025 | **[2022](https://github.com/Kennethguerra3/SqlServer2022Docker)**, que lleva más tiempo en producción sobre Railway |
+SQL Server 2025 tiene dos problemas conocidos al correr en Railway; abajo se explica cómo los trata esta plantilla.
 
 ---
 
@@ -35,7 +25,7 @@ Processors: 45
 
 En castellano: SQL Server 2025 da por hecho que el número de procesadores que ve encaja perfectamente en la topología del servidor. Si no encaja — por ejemplo, si ve 45 CPUs — **crashea antes de llegar a funcionar**.
 
-Reportado en las versiones RTM, CU1 y CU2, y el issue sigue abierto. **SQL Server 2022 no tiene este problema.**
+Reportado en las versiones RTM, CU1 y CU2, y el issue sigue abierto.
 
 ### Cómo lo resuelve esta plantilla
 
@@ -62,7 +52,7 @@ Baja `MSSQL_MAX_CPUS` a `2`, y si sigue, a `1`. El contenedor te lo dice en los 
 
 ### El segundo punto: la escritura en el disco de Railway
 
-La plantilla de SQL Server 2022 se ancla a **Ubuntu 20.04** a propósito, porque las imágenes sobre Ubuntu 22.04 tuvieron un bug de I/O contra el almacenamiento de Railway.
+Las imágenes de SQL Server sobre Ubuntu 22.04 tuvieron un bug de I/O contra el almacenamiento de Railway, que se evita con una imagen sobre **Ubuntu 20.04**.
 
 **Para SQL Server 2025 no existe imagen sobre Ubuntu 20.04.** Solo 22.04 y 24.04. Por eso esta plantilla aplica la configuración que Microsoft recomienda para discos sin FUA (*Forced Unit Access*), que es el caso de Railway: `writethrough = 1`, `alternatewritethrough = 1` y **sin** el traceflag 3979, que solo es para discos con FUA comprobado.
 
@@ -70,7 +60,7 @@ La plantilla de SQL Server 2022 se ancla a **Ubuntu 20.04** a propósito, porque
 
 **El de CPU es ruidoso.** Si ocurre, el contenedor no arranca y lo ves de inmediato. Bajas `MSSQL_MAX_CPUS` y listo.
 
-**El de I/O sería silencioso.** No apareció en las pruebas hechas, pero 2025 lleva menos tiempo que 2022 sobre Railway. Por eso, en producción:
+**El de I/O sería silencioso.** No apareció en las pruebas hechas, pero SQL Server 2025 lleva poco tiempo corriendo sobre Railway. Por eso, en producción:
 
 - **Configura los backups a R2 desde el primer día** ([cómo](#-backups-automáticos)). Son tu red de seguridad si una base se daña.
 - **Mira el log después de cada reinicio.** La revisión de bases avisa si alguna quedó dañada y la deja legible para que saques tus datos.
@@ -516,16 +506,6 @@ ALTER DATABASE [MiBase] SET RECOVERY SIMPLE;
     └── clean_old_logs.sh               # Purga de logs y backups antiguos
 ```
 
-### Diferencias con la plantilla de SQL Server 2022
-
-| | 2022 | 2025 |
-|---|---|---|
-| Imagen | `2022-CU23-ubuntu-20.04` | `2025-CU11-ubuntu-24.04` |
-| Bug de I/O de sqlpal | Evitado con Ubuntu 20.04 | Configuración para discos sin FUA (no hay imagen sobre 20.04) |
-| Bug de topología de CPU | No aplica | Mitigado con `taskset` (comprobado en Railway) |
-| Edición por defecto (`Developer`) | Developer | Enterprise Developer |
-| Tiempo en producción sobre Railway | Más largo | Menor: configura los backups a R2 desde el inicio |
-
 ### Decisiones de implementación
 
 - Se ancla a un **CU específico**, no a `2025-latest`. Un tag móvil cambia el motor bajo tus pies.
@@ -535,7 +515,7 @@ ALTER DATABASE [MiBase] SET RECOVERY SIMPLE;
 - La memoria se controla **solo** desde `MSSQL_MEMORY_LIMIT_MB`. No la fijes también por `sp_configure`: dos fuentes de verdad crean una ventana en la que SQL pide más RAM de la disponible y muere por OOM.
 - Disco: `writethrough = 1` y `alternatewritethrough = 1`, **sin** traceflag `3979`, que es la configuración que Microsoft indica para discos sin FUA.
 - Core dumps desactivados en `mssql.conf` (`coredump.disablecoredump`): un crash con dumps activos puede llenar el volumen.
-- Traceflags: `1800` (sector 4K), `3226` (no anota cada backup en el errorlog), `3023` (backups con CHECKSUM), y `1706` y `2505`, heredados de la plantilla 2022 y pendientes de revisar. Se quitó `3656`, que es de depuración.
+- Traceflags: `1800` (sector 4K), `3226` (no anota cada backup en el errorlog), `3023` (backups con CHECKSUM), y `1706` y `2505`, pendientes de revisar. Se quitó `3656`, que es de depuración.
 - `sudo` solo permite ejecutar `fix_volume_perms.sh`, sin argumentos. Antes permitía `chown` y `chmod` libres, lo que equivalía a dar root.
 - `rclone` va con versión fija y se verifica su SHA256 en el build.
 

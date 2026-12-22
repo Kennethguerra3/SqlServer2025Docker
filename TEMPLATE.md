@@ -2,8 +2,6 @@
 
 **SQL Server 2025 listo para producción, con backups diarios verificados, apagado seguro y recuperación ante fallos. Desplegado en 10 minutos.**
 
-Tiene las mismas funciones que la plantilla de [SQL Server 2022 en Railway](https://railway.com/deploy/sql-server-2022-en-railway-optimizado), más la mitigación de un bug de arranque propio de 2025.
-
 ---
 
 ## ✨ Qué incluye
@@ -43,9 +41,9 @@ Si aun así crashea, baja `MSSQL_MAX_CPUS` a `2` o `1`.
 
 ### 2. Escritura en el disco — configurada para Railway
 
-La plantilla de 2022 usa una imagen sobre Ubuntu 20.04 para esquivar un bug de I/O contra el almacenamiento de Railway. **Para 2025 no existe imagen sobre 20.04**, así que esta aplica la configuración que Microsoft recomienda para discos sin FUA: `writethrough = 1`, `alternatewritethrough = 1` y **sin** el traceflag 3979.
+Las imágenes de SQL Server sobre Ubuntu 22.04 tuvieron un bug de I/O contra el almacenamiento de Railway, que se evita con una imagen sobre Ubuntu 20.04. **Para 2025 no existe imagen sobre 20.04**, así que esta plantilla aplica la configuración que Microsoft recomienda para discos sin FUA: `writethrough = 1`, `alternatewritethrough = 1` y **sin** el traceflag 3979.
 
-No apareció en las pruebas, pero 2025 lleva menos tiempo que 2022 sobre Railway. **En producción, configura los backups a R2 desde el primer día.**
+No apareció en las pruebas, pero SQL Server 2025 lleva poco tiempo corriendo sobre Railway. **En producción, configura los backups a R2 desde el primer día.**
 
 ---
 
@@ -163,7 +161,6 @@ Agrégalas en la pestaña **Variables** del servicio; sin ellas, los backups se 
 ## 🔗 Enlaces
 
 - 📖 **[Documentación completa en GitHub](https://github.com/Kennethguerra3/SqlServer2025Docker)** — guía paso a paso y detalles de las mitigaciones
-- [Plantilla de SQL Server 2022](https://railway.com/deploy/sql-server-2022-en-railway-optimizado)
 - 🐛 [mssql-docker#951 — el bug de topología de CPU](https://github.com/microsoft/mssql-docker/issues/951)
 - [Ediciones de SQL Server 2025 — Microsoft](https://learn.microsoft.com/es-es/sql/sql-server/editions-and-components-of-sql-server-2025)
 - [Railway — documentación](https://docs.railway.app)
