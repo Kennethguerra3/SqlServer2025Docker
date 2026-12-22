@@ -1,15 +1,15 @@
-# 🧪 SQL Server 2025 en Railway — Plantilla de pruebas
+# Deploy and Host SQL Server 2025 en Railway — Plantilla de pruebas
 
 **SQL Server 2025 en Railway, con mitigación para el bug de arranque que afecta a esta versión. Para entornos de prueba, no para producción.**
 
-> ## ⚠️ Lee esto antes de desplegar
->
-> SQL Server 2025 tiene un **bug de arranque abierto en Microsoft** ([mssql-docker#951](https://github.com/microsoft/mssql-docker/issues/951)) que hace crashear el contenedor en muchos servidores. Esta plantilla lo mitiga, pero hay un segundo riesgo que **no tiene solución disponible** en esta versión.
->
-> **Si necesitas SQL Server para producción, usa la plantilla de 2022:**
-> 👉 **[SQL Server 2022 en Railway](https://github.com/Kennethguerra3/SqlServer2022Docker)**
->
-> Esa está probada en producción, anclada a una imagen base que evita ambos problemas, y tiene exactamente las mismas funciones.
+## ⚠️ Lee esto antes de desplegar
+
+SQL Server 2025 tiene un **bug de arranque abierto en Microsoft** ([mssql-docker#951](https://github.com/microsoft/mssql-docker/issues/951)) que hace crashear el contenedor en muchos servidores. Esta plantilla lo mitiga, pero hay un segundo riesgo que **no tiene solución disponible** en esta versión.
+
+**Si necesitas SQL Server para producción, usa la plantilla de 2022:**
+👉 **[SQL Server 2022 en Railway](https://railway.com/deploy/sql-server-2022-en-railway-optimizado)**
+
+Esa está probada en producción, anclada a una imagen base que evita ambos problemas, y tiene exactamente las mismas funciones.
 
 ---
 
@@ -78,15 +78,13 @@ Todo lo de la plantilla de 2022, más la mitigación de CPU:
 
 ---
 
-## 🌍 Deploy and Host
-
-### About Hosting
+## About Hosting SQL Server 2025
 
 Railway construye la imagen desde el `Dockerfile` del repositorio en cada `push` y monta un volumen persistente que sobrevive a los despliegues. El servicio queda en la red privada del proyecto salvo que expongas un proxy TCP.
 
 Para una plantilla de pruebas eso da algo valioso: puedes destruir y recrear el entorno completo en minutos, que es exactamente lo que quieres al validar una versión nueva del motor.
 
-### Why Deploy
+## Why Deploy SQL Server 2025 on Railway
 
 **Evaluar SQL Server 2025 sin tocar tu producción.** Las funciones nuevas del motor se prueban contra tus datos reales copiados, no contra la base viva.
 
@@ -94,16 +92,16 @@ Para una plantilla de pruebas eso da algo valioso: puedes destruir y recrear el 
 
 **Validar la migración antes de comprometerte.** Si tu aplicación depende de comportamientos específicos del motor, aquí lo compruebas.
 
-### Common Use Cases
+## Common Use Cases
 
 - **Evaluación de SQL Server 2025** — probar funciones nuevas antes de planear una migración.
 - **Entornos de QA y staging** — con datos que se pueden regenerar.
 - **Pruebas de concepto** — demos y prototipos con vida corta.
 - **Pruebas de compatibilidad** — verificar que tu aplicación funciona contra el motor nuevo.
 
-### Dependencies for
+## Dependencies for SQL Server 2025 Hosting
 
-#### Deployment Dependencies
+### Deployment Dependencies
 
 - **Cuenta de Railway con plan de pago.** SQL Server necesita ~2 GB de RAM.
 - **Un volumen persistente.** Sin él pierdes las bases en cada despliegue.
@@ -123,11 +121,13 @@ Para una plantilla de pruebas eso da algo valioso: puedes destruir y recrear el 
 
 ### 2. Volumen persistente
 
-**Settings → Volumes → Add Volume**, y en **Mount Path** exactamente:
+La plantilla ya lo crea, montado en:
 
 ```text
 /var/opt/mssql
 ```
+
+No lo quites ni cambies la ruta: ahí viven tus bases.
 
 ### 3. Abrir el puerto (si te conectas desde fuera)
 
@@ -166,7 +166,7 @@ En SSMS el host y el puerto se escriben separados por **coma**: `host,puerto`.
 
 ### Backups a R2 (opcional, pero úsalo igual)
 
-Aunque sea un entorno de pruebas, un backup te ahorra rehacer el trabajo si la base se corrompe — que es un escenario más probable aquí que en la plantilla de 2022.
+Aunque sea un entorno de pruebas, un backup te ahorra rehacer el trabajo si la base se corrompe — que es un escenario más probable aquí que en la plantilla de 2022. Agrégalas en la pestaña **Variables** del servicio; sin ellas, los backups se quedan en el volumen.
 
 | Variable | Ejemplo |
 |---|---|
@@ -174,7 +174,7 @@ Aunque sea un entorno de pruebas, un backup te ahorra rehacer el trabajo si la b
 | `RCLONE_CONFIG_R2_TYPE` | `s3` |
 | `RCLONE_CONFIG_R2_PROVIDER` | `Cloudflare` |
 | `RCLONE_CONFIG_R2_REGION` | `auto` |
-| `RCLONE_CONFIG_R2_ENDPOINT` | `https://<ACCOUNT_ID>.r2.cloudflarestorage.com` |
+| `RCLONE_CONFIG_R2_ENDPOINT` | `https://TU_ACCOUNT_ID.r2.cloudflarestorage.com` |
 | `RCLONE_CONFIG_R2_ACCESS_KEY_ID` | *(token de R2)* |
 | `RCLONE_CONFIG_R2_SECRET_ACCESS_KEY` | *(token de R2)* |
 | `BACKUP_HOUR` / `BACKUP_MINUTE` | `23` / `40` |
@@ -200,22 +200,6 @@ Dado que esta plantilla ya está acotada a entornos de prueba, Developer es la e
 | SSMS no conecta | Usaste `host:puerto` en vez de `host,puerto` |
 | Unhealthy al inicio | Normal los primeros 90 s — 2025 arranca más lento que 2022 |
 | Corrupción o errores de I/O extraños | Probablemente el riesgo #2. Reporta lo que veas y considera volver a 2022. |
-
----
-
-## 📁 Qué hay dentro
-
-```text
-.
-├── Dockerfile                          # Imagen 2025-CU11 con mitigación de CPU
-└── scripts/
-    ├── entrypoint.sh                   # taskset, apagado limpio, tareas de fondo
-    ├── fix_volume_perms.sh             # Permisos del volumen (único comando con sudo)
-    ├── auto_repair.sql                 # Escalera de reparación NO destructiva
-    ├── auto_repair_dataloss.sql        # Reparación destructiva (tras variable)
-    ├── backup_to_r2.sh                 # Backup diario comprimido y verificado
-    └── clean_old_logs.sh               # Purga de logs y backups antiguos
-```
 
 ---
 
