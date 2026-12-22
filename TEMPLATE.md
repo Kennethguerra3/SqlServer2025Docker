@@ -4,7 +4,7 @@
 
 > ## ⚠️ Lee esto antes de desplegar
 >
-> SQL Server 2025 tiene un **bug de arranque abierto en Microsoft** ([mssql-docker#954](https://github.com/microsoft/mssql-docker/issues/954)) que hace crashear el contenedor en muchos servidores. Esta plantilla lo mitiga, pero hay un segundo riesgo que **no tiene solución disponible** en esta versión.
+> SQL Server 2025 tiene un **bug de arranque abierto en Microsoft** ([mssql-docker#951](https://github.com/microsoft/mssql-docker/issues/951)) que hace crashear el contenedor en muchos servidores. Esta plantilla lo mitiga, pero hay un segundo riesgo que **no tiene solución disponible** en esta versión.
 >
 > **Si necesitas SQL Server para producción, usa la plantilla de 2022:**
 > 👉 **[SQL Server 2022 en Railway](https://github.com/Kennethguerra3/SqlServer2022Docker)**
@@ -40,12 +40,12 @@ File=LibOS\Windows\Kernel\SQLPal\common\dk\sos\src\sosnumap.cpp Line=208
 Processors: 45
 ```
 
-Confirmado en RTM, CU1 y CU2. SQL Server 2022 no lo tiene.
+Reportado en RTM, CU1 y CU2, y el issue sigue abierto. SQL Server 2022 no lo tiene.
 
 El arreglo oficial de Microsoft es arrancar Docker con `--cpuset-cpus`, **que Railway no permite pasar**. Esta plantilla lo resuelve desde dentro con `taskset`, fijando la afinidad del proceso a una potencia de dos — un número que siempre encaja. En los logs verás:
 
 ```text
-CPU: el nodo expone 32 procesadores; fijando afinidad a 4 (0-3).
+CPU: el contenedor puede usar 32 procesadores; fijando afinidad a 4 (0,1,2,3).
 ```
 
 Si aun así crashea, bajas `MSSQL_MAX_CPUS` a `2` o `1`. **Este riesgo es ruidoso: si ocurre lo ves de inmediato.**
@@ -54,7 +54,7 @@ Si aun así crashea, bajas `MSSQL_MAX_CPUS` a `2` o `1`. **Este riesgo es ruidos
 
 La plantilla de 2022 se ancla a **Ubuntu 20.04** a propósito, porque las imágenes sobre 22.04 tienen un bug de I/O síncrono que revienta contra el almacenamiento de Railway.
 
-**Para SQL Server 2025 no existe imagen sobre Ubuntu 20.04.** Solo 22.04 y 24.04. Esta plantilla aplica las mitigaciones documentadas — `writethrough`, `alternateosync` y los traceflags 3979 y 1800 — pero no hay garantía.
+**Para SQL Server 2025 no existe imagen sobre Ubuntu 20.04.** Solo 22.04 y 24.04. Esta plantilla aplica la configuración que Microsoft recomienda para discos sin FUA (*Forced Unit Access*): `writethrough = 1`, `alternatewritethrough = 1` y **sin** el traceflag 3979, que solo es para discos con FUA comprobado. Aun así, no hay garantía.
 
 **Este riesgo es silencioso.** Puede tardar semanas y manifestarse como corrupción de datos. Es la razón real por la que esta plantilla está acotada a entornos desechables.
 
@@ -64,9 +64,9 @@ La plantilla de 2022 se ancla a **Ubuntu 20.04** a propósito, porque las imáge
 
 Todo lo de la plantilla de 2022, más la mitigación de CPU:
 
-**🔐 Backups diarios y verificados** — comprime, verifica con `RESTORE VERIFYONLY`, sube a Cloudflare R2 y solo entonces borra la copia local. Con retención configurable.
+**🔐 Backups diarios y verificados** — de tus bases y de `master`, `model` y `msdb`. Comprime, verifica con `RESTORE VERIFYONLY`, sube a Cloudflare R2 y solo entonces borra la copia local. Con retención configurable, y si la base estuvo apagada a la hora del backup, respalda al volver a encender.
 
-**🛡️ Reparación que no destruye datos** — tres niveles seguros ante una base `SUSPECT`. La opción que borra páginas corruptas requiere que tú la autorices por variable.
+**🛡️ Reparación que no destruye datos** — ante una base `SUSPECT` o `RECOVERY_PENDING`, reintenta abrirla y, si no puede, la deja legible en `EMERGENCY` y te dice qué tan dañada está. No toca las bases que solo se están recuperando. La opción que borra páginas corruptas requiere que tú la autorices por variable, y no actúa si antes no pudo copiar y verificar los archivos de la base.
 
 **⚡ Apagado limpio** — `SHUTDOWN` con checkpoint, no `WITH NOWAIT`, para que el siguiente arranque no necesite *crash recovery*.
 
@@ -74,7 +74,7 @@ Todo lo de la plantilla de 2022, más la mitigación de CPU:
 
 **🧹 Purga automática** de logs y backups antiguos.
 
-**🏷️ Anclada a `2025-CU4-ubuntu-24.04`** y no a `2025-latest`: un tag móvil te cambia el motor sin avisar, y las versiones anteriores están confirmadas como afectadas por el bug de CPU.
+**🏷️ Anclada a `2025-CU11-ubuntu-24.04`** y no a `2025-latest`: un tag móvil te cambia el motor sin avisar.
 
 ---
 
@@ -160,7 +160,9 @@ En SSMS el host y el puerto se escriben separados por **coma**: `host,puerto`.
 | `TZ` | `America/Lima` | Zona horaria |
 | `MSSQL_PID` | `Developer` | Edición — ver aviso de licencia |
 | `MSSQL_SUSPEND` | `false` | `true` deja la base dormida |
-| `MSSQL_SHUTDOWN_TIMEOUT` | `20` | Segundos de espera al apagar |
+| `MSSQL_SHUTDOWN_TIMEOUT` | `90` | Segundos de espera al apagar |
+| `RAILWAY_DEPLOYMENT_DRAINING_SECONDS` | `120` *(recomendado)* | Tiempo que Railway espera antes de matar el contenedor. Debe superar `MSSQL_SHUTDOWN_TIMEOUT` para que el apagado sea limpio. |
+| `MSSQL_MODEL_RECOVERY` | `SIMPLE` | Modo de recuperación de las bases nuevas. `FULL` solo si vas a hacer backups de log. |
 
 ### Backups a R2 (opcional, pero úsalo igual)
 
@@ -168,7 +170,7 @@ Aunque sea un entorno de pruebas, un backup te ahorra rehacer el trabajo si la b
 
 | Variable | Ejemplo |
 |---|---|
-| `R2_BUCKET` | `mis-backups-sql` |
+| `R2_BUCKET` | `mis-backups-sql` *(obligatoria para subir; usa un bucket dedicado)* |
 | `RCLONE_CONFIG_R2_TYPE` | `s3` |
 | `RCLONE_CONFIG_R2_PROVIDER` | `Cloudflare` |
 | `RCLONE_CONFIG_R2_REGION` | `auto` |
@@ -205,9 +207,10 @@ Dado que esta plantilla ya está acotada a entornos de prueba, Developer es la e
 
 ```text
 .
-├── Dockerfile                          # Imagen 2025-CU4 con mitigación de CPU
+├── Dockerfile                          # Imagen 2025-CU11 con mitigación de CPU
 └── scripts/
     ├── entrypoint.sh                   # taskset, apagado limpio, tareas de fondo
+    ├── fix_volume_perms.sh             # Permisos del volumen (único comando con sudo)
     ├── auto_repair.sql                 # Escalera de reparación NO destructiva
     ├── auto_repair_dataloss.sql        # Reparación destructiva (tras variable)
     ├── backup_to_r2.sh                 # Backup diario comprimido y verificado
@@ -220,6 +223,6 @@ Dado que esta plantilla ya está acotada a entornos de prueba, Developer es la e
 
 - 📖 **[Documentación completa en GitHub](https://github.com/Kennethguerra3/SqlServer2025Docker)** — guía paso a paso y detalles de las mitigaciones
 - ✅ **[Versión SQL Server 2022 — para producción](https://github.com/Kennethguerra3/SqlServer2022Docker)**
-- 🐛 [mssql-docker#954 — el bug de topología de CPU](https://github.com/microsoft/mssql-docker/issues/954)
+- 🐛 [mssql-docker#951 — el bug de topología de CPU](https://github.com/microsoft/mssql-docker/issues/951)
 - [SQL Server en Docker — Microsoft](https://learn.microsoft.com/es-es/sql/linux/sql-server-linux-docker-container-deployment)
 - [Railway — documentación](https://docs.railway.app)
