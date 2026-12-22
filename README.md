@@ -1,40 +1,16 @@
-# 🧪 SQL Server 2025 en Railway — Plantilla de pruebas
+# 🗄️ SQL Server 2025 en Railway
 
-> ## ⚠️ ESTA PLANTILLA ES PARA ENTORNOS DE PRUEBA
->
-> **No la uses para producción ni para datos de clientes.**
->
-> SQL Server 2025 tiene un bug de arranque abierto en Microsoft (detallado abajo) y, a diferencia de la versión 2022, no existe una imagen base que esquive el problema de I/O con el almacenamiento de Railway.
->
-> **Para producción usa la plantilla de SQL Server 2022:**
-> 👉 [github.com/Kennethguerra3/SqlServer2022Docker](https://github.com/Kennethguerra3/SqlServer2022Docker)
->
-> Esa está probada en producción y anclada a una imagen base que evita ambos problemas.
+[![Deploy on Railway](https://railway.com/button.svg)](https://railway.com/deploy/sql-server-2025-en-1?referralCode=DFuuA2&utm_medium=integration&utm_source=template&utm_campaign=generic)
 
-Esta plantilla existe para **proyectos internos, pruebas de concepto y validar funciones nuevas de SQL Server 2025** antes de considerar una migración. Trae mitigaciones para los bugs conocidos, pero no hay garantía de estabilidad.
+**SQL Server 2025 en Railway, listo para producción: backups diarios verificados a Cloudflare R2, apagado seguro, recuperación automática no destructiva y apagado programado para pagar solo las horas de uso.**
 
-Incluye lo mismo que la de 2022: apagado seguro, recuperación automática no destructiva, backups diarios a Cloudflare R2, y apagado programado para pagar solo las horas de uso.
+SQL Server 2025 tiene dos problemas conocidos al correr en Railway; abajo se explica cómo los trata esta plantilla.
 
 ---
 
-## 🤔 ¿Cuál plantilla debo usar?
+## 🛑 Lee esto antes de desplegar
 
-| Tu caso | Usa |
-|---|---|
-| Datos de clientes o de tu empresa | **[2022](https://github.com/Kennethguerra3/SqlServer2022Docker)** |
-| Cualquier cosa que no puedas perder | **[2022](https://github.com/Kennethguerra3/SqlServer2022Docker)** |
-| Algo que tiene que funcionar hoy | **[2022](https://github.com/Kennethguerra3/SqlServer2022Docker)** |
-| Probar funciones nuevas de 2025 | **2025** (esta) |
-| Proyecto interno o PoC desechable | **2025** (esta) |
-| Entorno de QA que puedes recrear | **2025** (esta) |
-
-**La regla simple:** si te dolería perder los datos, usa la de 2022.
-
----
-
-## 🛑 LEE ESTO ANTES DE NADA
-
-SQL Server 2025 tiene **un bug abierto de Microsoft** que hace que el contenedor crashee al arrancar en muchos servidores. Esta plantilla trae una mitigación, pero necesitas saberlo antes de decidir.
+SQL Server 2025 tiene **un bug abierto de Microsoft** que hace que el contenedor crashee al arrancar en muchos servidores. Esta plantilla trae la mitigación; conviene que sepas cómo funciona.
 
 ### El problema
 
@@ -49,7 +25,7 @@ Processors: 45
 
 En castellano: SQL Server 2025 da por hecho que el número de procesadores que ve encaja perfectamente en la topología del servidor. Si no encaja — por ejemplo, si ve 45 CPUs — **crashea antes de llegar a funcionar**.
 
-Reportado en las versiones RTM, CU1 y CU2, y el issue sigue abierto. **SQL Server 2022 no tiene este problema.**
+Reportado en las versiones RTM, CU1 y CU2, y el issue sigue abierto.
 
 ### Cómo lo resuelve esta plantilla
 
@@ -58,11 +34,11 @@ El arreglo oficial de Microsoft es arrancar Docker con `--cpuset-cpus`, pero **R
 Esta plantilla lo resuelve desde dentro del contenedor con `taskset`, que limita el proceso a un número de CPUs que siempre encaja (1, 2, 4, 8...). En los logs verás:
 
 ```text
-CPU: el contenedor puede usar 32 procesadores; fijando afinidad a 4 (0,1,2,3).
+CPU: el contenedor puede usar 48 procesadores; fijando afinidad a 4 (0,1,2,3).
 CPU: esto evita el crash de SQLPAL (microsoft/mssql-docker#951).
 ```
 
-Se controla con la variable `MSSQL_MAX_CPUS` (por defecto `4`).
+Se controla con la variable `MSSQL_MAX_CPUS` (por defecto `4`). Comprobado en Railway con `2025-CU11`: el contenedor veía 48 procesadores y arrancó sin el ASSERT.
 
 ### Si aun así crashea
 
@@ -74,21 +50,20 @@ Baja `MSSQL_MAX_CPUS` a `2`, y si sigue, a `1`. El contenedor te lo dice en los 
 !!! topologia de CPU: baja MSSQL_MAX_CPUS a 2 (o 1) y reintenta.
 ```
 
-### El segundo riesgo, del que no hay escape
+### El segundo punto: la escritura en el disco de Railway
 
-La plantilla de SQL Server 2022 se ancla a **Ubuntu 20.04** a propósito, porque las imágenes sobre Ubuntu 22.04 tienen un bug de I/O que revienta contra el almacenamiento de Railway.
+Las imágenes de SQL Server sobre Ubuntu 22.04 tuvieron un bug de I/O contra el almacenamiento de Railway, que se evita con una imagen sobre **Ubuntu 20.04**.
 
-**Para SQL Server 2025 no existe imagen sobre Ubuntu 20.04.** Solo 22.04 y 24.04. Esta plantilla aplica la configuración que Microsoft recomienda para discos sin FUA (*Forced Unit Access*), que es el caso de Railway: `writethrough = 1`, `alternatewritethrough = 1` y **sin** el traceflag 3979, que solo es para discos con FUA comprobado. Aun así, no hay garantía.
+**Para SQL Server 2025 no existe imagen sobre Ubuntu 20.04.** Solo 22.04 y 24.04. Por eso esta plantilla aplica la configuración que Microsoft recomienda para discos sin FUA (*Forced Unit Access*), que es el caso de Railway: `writethrough = 1`, `alternatewritethrough = 1` y **sin** el traceflag 3979, que solo es para discos con FUA comprobado.
 
-### 👉 Qué significa esto en la práctica
+### 👉 Qué significa esto en producción
 
-Los dos riesgos son de naturaleza distinta:
+**El de CPU es ruidoso.** Si ocurre, el contenedor no arranca y lo ves de inmediato. Bajas `MSSQL_MAX_CPUS` y listo.
 
-**El de CPU es ruidoso.** Si ocurre, el contenedor no arranca y lo ves de inmediato. Molesto pero inofensivo — bajas `MSSQL_MAX_CPUS` y listo.
+**El de I/O sería silencioso.** No apareció en las pruebas hechas, pero SQL Server 2025 lleva poco tiempo corriendo sobre Railway. Por eso, en producción:
 
-**El de I/O es silencioso.** Puede tardar semanas en manifestarse y aparecer como corrupción de datos. Ese es el motivo real por el que esta plantilla no debe tocar nada importante.
-
-Por eso: úsala para lo que puedas recrear desde cero sin perder nada. Y **aun en pruebas, configura los backups** — te ahorra rehacer el trabajo si la base se corrompe.
+- **Configura los backups a R2 desde el primer día** ([cómo](#-backups-automáticos)). Son tu red de seguridad si una base se daña.
+- **Mira el log después de cada reinicio.** La revisión de bases avisa si alguna quedó dañada y la deja legible para que saques tus datos.
 
 ---
 
@@ -101,15 +76,22 @@ Por eso: úsala para lo que puedas recrear desde cero sin perder nada. Y **aun e
 
 ### ⚠️ Aviso sobre la licencia
 
-Esta plantilla usa la edición **Developer**. Es gratuita y completa, **pero Microsoft solo permite usarla para desarrollo y pruebas — no para producción.**
+Por defecto la plantilla arranca con `MSSQL_PID=Developer`, que en SQL Server 2025 levanta la edición **Enterprise Developer**: gratuita y completa, **pero Microsoft solo permite usarla para desarrollo y pruebas — no para producción.**
 
-Si vas a guardar datos reales, cambia `MSSQL_PID`:
+Para producción, cambia `MSSQL_PID` en la pestaña **Variables** del servicio:
 
-| Valor | Costo | Límites |
+| Valor | Costo | Para qué |
 |---|---|---|
-| `Developer` | Gratis | Solo desarrollo y pruebas |
-| `Express` | Gratis | 10 GB por base, 1.4 GB de RAM |
-| `Standard` | Licencia de pago | Sin límites prácticos |
+| `Developer` | Gratis | Solo desarrollo y pruebas. Es el valor por defecto. |
+| `StandardDeveloper` | Gratis | Solo desarrollo y pruebas, con las funciones de Standard. Sirve para probar lo mismo que tendrás en producción con Standard. |
+| `Express` | Gratis | Producción pequeña: hasta 50 GB por base y 1 socket o 4 núcleos. |
+| `Standard` | Licencia de pago | Producción: hasta 4 sockets o 32 núcleos y 256 GB de memoria para datos. |
+| `EnterpriseCore` | Licencia de pago | Producción sin límites del motor. Es la opción para Enterprise: `Enterprise` es la licencia antigua por CAL, limitada a 20 núcleos y ya no se vende. |
+| Tu clave de producto | Licencia de pago | En la forma `#####-#####-#####-#####-#####`. |
+
+Puedes empezar con `Developer` y cambiar después: al redesplegar con otro `MSSQL_PID`, el motor toma la edición nueva sobre el mismo volumen y lo anota en el log ("El PID de licencias se ha procesado correctamente"). Se comprobó de `Developer` a `Standard` y a `EnterpriseCore`.
+
+Con `Standard`, `EnterpriseCore` o una clave declaras que tienes la licencia. Revisa con tu proveedor de licencias cuántos núcleos debes cubrir: Railway le muestra al contenedor muchos más procesadores de los que usa el motor (en la prueba, 48 visibles y 4 en uso por `MSSQL_MAX_CPUS`).
 
 **No es una recomendación técnica, es una obligación legal.**
 
@@ -119,7 +101,9 @@ Si vas a guardar datos reales, cambia `MSSQL_PID`:
 
 ### Paso 1 — Crear el servicio
 
-En Railway: **New Project** → **Deploy from GitHub repo** → elige este repositorio.
+Haz clic en el botón **Deploy on Railway** de arriba. La plantilla crea el servicio con el volumen ya montado y solo te pide la contraseña de `sa`: con eso cubres los pasos 2 y 3.
+
+Si prefieres armarlo a mano: en Railway, **New Project** → **Deploy from GitHub repo** → elige este repositorio, y sigue con los pasos 2 y 3.
 
 ### Paso 2 — Poner la contraseña de `sa`
 
@@ -522,15 +506,6 @@ ALTER DATABASE [MiBase] SET RECOVERY SIMPLE;
     └── clean_old_logs.sh               # Purga de logs y backups antiguos
 ```
 
-### Diferencias con la plantilla de SQL Server 2022
-
-| | 2022 | 2025 |
-|---|---|---|
-| Imagen | `2022-CU23-ubuntu-20.04` | `2025-CU11-ubuntu-24.04` |
-| Bug de I/O de sqlpal | Evitado con Ubuntu 20.04 | **Sin escape** — solo mitigaciones |
-| Bug de topología de CPU | No aplica | Mitigado con `taskset` |
-| Estabilidad | Probado en producción | **A validar** |
-
 ### Decisiones de implementación
 
 - Se ancla a un **CU específico**, no a `2025-latest`. Un tag móvil cambia el motor bajo tus pies.
@@ -540,7 +515,7 @@ ALTER DATABASE [MiBase] SET RECOVERY SIMPLE;
 - La memoria se controla **solo** desde `MSSQL_MEMORY_LIMIT_MB`. No la fijes también por `sp_configure`: dos fuentes de verdad crean una ventana en la que SQL pide más RAM de la disponible y muere por OOM.
 - Disco: `writethrough = 1` y `alternatewritethrough = 1`, **sin** traceflag `3979`, que es la configuración que Microsoft indica para discos sin FUA.
 - Core dumps desactivados en `mssql.conf` (`coredump.disablecoredump`): un crash con dumps activos puede llenar el volumen.
-- Traceflags: `1800` (sector 4K), `3226` (no anota cada backup en el errorlog), `3023` (backups con CHECKSUM), y `1706` y `2505`, heredados de la plantilla 2022 y pendientes de revisar. Se quitó `3656`, que es de depuración.
+- Traceflags: `1800` (sector 4K), `3226` (no anota cada backup en el errorlog), `3023` (backups con CHECKSUM), y `1706` y `2505`, pendientes de revisar. Se quitó `3656`, que es de depuración.
 - `sudo` solo permite ejecutar `fix_volume_perms.sh`, sin argumentos. Antes permitía `chown` y `chmod` libres, lo que equivalía a dar root.
 - `rclone` va con versión fija y se verifica su SHA256 en el build.
 
