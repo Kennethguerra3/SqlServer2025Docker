@@ -12,3 +12,6 @@ R2_ACCESS_KEY_ID.txt
 *.pem
 .env
 .env.*
+
+# Logs locales (los escribe el servidor MCP de SQL Server)
+logs/

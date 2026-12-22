@@ -1,12 +1,26 @@
 -- ==========================================================
 -- AUTO-REPARACION NO DESTRUCTIVA
 -- ==========================================================
--- Corre en CADA arranque. Por diseño no puede perder datos:
--- solo intenta ONLINE y, como maximo, REPAIR_REBUILD.
+-- Corre en CADA arranque. Por diseño no borra datos:
+--   1. SET ONLINE: reintenta abrir la base.
+--   2. Si no abre: EMERGENCY, que la deja legible (solo lectura,
+--      solo sysadmin) sin modificar una sola pagina.
+--   3. CHECKDB de diagnostico (solo lectura): dice que nivel de
+--      reparacion haria falta.
 --
--- La reparacion destructiva (REPAIR_ALLOW_DATA_LOSS) vive en
--- auto_repair_dataloss.sql y solo se invoca si la variable
--- MSSQL_ALLOW_DATA_LOSS_REPAIR esta en true. Nunca por defecto.
+-- No intenta REPAIR_REBUILD: SQL Server no lo permite en EMERGENCY
+-- (error 7901), y una base SUSPECT o RECOVERY_PENDING no se abre de
+-- otro modo. Para ellas la unica reparacion es REPAIR_ALLOW_DATA_LOSS,
+-- que solo corre si MSSQL_ALLOW_DATA_LOSS_REPAIR=true (ver el
+-- entrypoint y auto_repair_dataloss.sql). Nunca por defecto.
+--
+-- Una base en EMERGENCY no se queda asi para siempre: en el siguiente
+-- arranque el paso 1 vuelve a intentar SET ONLINE, que la recupera si
+-- la causa (por ejemplo, el volumen) ya se resolvio.
+--
+-- Los mensajes no llevan prefijo: el entrypoint antepone
+-- "[auto_repair]" a cada linea. sqlcmd borra un "[...]" al inicio de
+-- un PRINT, asi que ponerlo aqui no serviria.
 --
 -- NOTA: la configuracion de memoria salio de aqui a proposito.
 -- El unico dueño del limite es MSSQL_MEMORY_LIMIT_MB (Dockerfile).
@@ -18,35 +32,60 @@ GO
 
 SET NOCOUNT ON;
 
-PRINT '[auto_repair] === Revision de estado de bases de datos ===';
+PRINT '=== Revision de estado de bases de datos ===';
+
+-- ----------------------------------------------------------
+-- Las bases en RECOVERING estan haciendo su recuperacion normal
+-- tras un apagado brusco: no estan dañadas. Tocarlas (SET ONLINE,
+-- EMERGENCY, CHECKDB) en ese momento las interrumpe. Esperamos
+-- hasta 5 minutos a que terminen; las que sigan en RECOVERING se
+-- dejan en paz porque no entran en el filtro de abajo.
+-- Solo se tocan estados que SQL Server no resuelve solo:
+-- SUSPECT, RECOVERY_PENDING y EMERGENCY. OFFLINE y RESTORING
+-- suelen ser intencionales y tampoco se tocan.
+-- (Mismo criterio que la plantilla 2022, commit 3c26e58.)
+-- ----------------------------------------------------------
+DECLARE @EsperaSeg INT = 0;
+WHILE EXISTS (SELECT 1 FROM sys.databases
+              WHERE database_id > 4 AND state_desc = 'RECOVERING')
+      AND @EsperaSeg < 300
+BEGIN
+    IF @EsperaSeg % 30 = 0
+        PRINT 'Esperando a que terminen las bases en RECOVERING...';
+    WAITFOR DELAY '00:00:05';
+    SET @EsperaSeg += 5;
+END
+IF EXISTS (SELECT 1 FROM sys.databases WHERE database_id > 4 AND state_desc = 'RECOVERING')
+    PRINT 'Aun hay bases en RECOVERING tras 5 min. No se tocan.';
 
 DECLARE @Bad INT = (
     SELECT COUNT(*) FROM sys.databases
-    WHERE state_desc <> 'ONLINE' AND database_id > 4
+    WHERE state_desc IN ('SUSPECT', 'RECOVERY_PENDING', 'EMERGENCY') AND database_id > 4
 );
 
 IF @Bad = 0
 BEGIN
-    PRINT '[auto_repair] Todas las bases de usuario estan ONLINE. Nada que hacer.';
+    PRINT 'Ninguna base de usuario dañada. Nada que hacer.';
 END
 ELSE
 BEGIN
-    PRINT '[auto_repair] ATENCION: ' + CAST(@Bad AS NVARCHAR(10))
-        + ' base(s) fuera de linea. Iniciando escalera no destructiva.';
+    PRINT 'ATENCION: ' + CAST(@Bad AS NVARCHAR(10))
+        + ' base(s) dañada(s) (SUSPECT, RECOVERY_PENDING o EMERGENCY). Iniciando escalera no destructiva.';
 
-    DECLARE @Db SYSNAME, @State NVARCHAR(60), @SQL NVARCHAR(MAX);
+    DECLARE @Db SYSNAME, @State NVARCHAR(60), @Ahora NVARCHAR(60), @SQL NVARCHAR(MAX),
+            @Intento INT, @Error NVARCHAR(4000);
 
     DECLARE BadDbCursor CURSOR LOCAL FAST_FORWARD FOR
         SELECT name, state_desc
         FROM sys.databases
-        WHERE state_desc <> 'ONLINE' AND database_id > 4;
+        WHERE state_desc IN ('SUSPECT', 'RECOVERY_PENDING', 'EMERGENCY') AND database_id > 4;
 
     OPEN BadDbCursor;
     FETCH NEXT FROM BadDbCursor INTO @Db, @State;
 
     WHILE @@FETCH_STATUS = 0
     BEGIN
-        PRINT '[auto_repair] --- ' + @Db + ' (estado: ' + @State + ') ---';
+        PRINT '--- ' + @Db + ' (estado: ' + @State + ') ---';
 
         -- ------------------------------------------------------
         -- PELDAÑO 1: intentar ONLINE directo.
@@ -55,72 +94,77 @@ BEGIN
         -- No hay corrupcion real; solo hay que reintentar.
         -- ------------------------------------------------------
         BEGIN TRY
-            SET @SQL = 'ALTER DATABASE ' + QUOTENAME(@Db) + ' SET ONLINE;';
+            SET @SQL = N'ALTER DATABASE ' + QUOTENAME(@Db) + N' SET ONLINE;';
             EXEC sp_executesql @SQL;
-            PRINT '[auto_repair] ' + @Db + ': recuperada con SET ONLINE. Sin perdida de datos.';
         END TRY
         BEGIN CATCH
-            PRINT '[auto_repair] ' + @Db + ': SET ONLINE fallo -> ' + ERROR_MESSAGE();
+            PRINT @Db + ': SET ONLINE fallo -> ' + ERROR_MESSAGE();
+        END CATCH
 
-            -- ------------------------------------------------------
-            -- PELDAÑO 2: diagnosticar antes de tocar nada.
-            -- CHECKDB en modo solo lectura: dice si hay corrupcion real
-            -- y de que nivel, sin modificar una sola pagina.
-            -- ------------------------------------------------------
-            BEGIN TRY
-                PRINT '[auto_repair] ' + @Db + ': ejecutando CHECKDB de diagnostico (solo lectura)...';
-                SET @SQL = 'DBCC CHECKDB (' + QUOTENAME(@Db) + ') WITH NO_INFOMSGS, ALL_ERRORMSGS;';
-                EXEC sp_executesql @SQL;
-                PRINT '[auto_repair] ' + @Db + ': CHECKDB no reporto errores de consistencia.';
-            END TRY
-            BEGIN CATCH
-                PRINT '[auto_repair] ' + @Db + ': CHECKDB reporto -> ' + ERROR_MESSAGE();
-            END CATCH
+        SELECT @Ahora = state_desc FROM sys.databases WHERE name = @Db;
 
-            -- ------------------------------------------------------
-            -- PELDAÑO 3: REPAIR_REBUILD.
-            -- Reconstruye indices y corrige lo reparable SIN borrar datos.
-            -- Es el limite de lo que este script puede hacer solo.
-            -- ------------------------------------------------------
-            BEGIN TRY
-                PRINT '[auto_repair] ' + @Db + ': intentando REPAIR_REBUILD (no destructivo)...';
-
-                SET @SQL = 'ALTER DATABASE ' + QUOTENAME(@Db) + ' SET EMERGENCY;';
-                EXEC sp_executesql @SQL;
-
-                SET @SQL = 'ALTER DATABASE ' + QUOTENAME(@Db) + ' SET SINGLE_USER WITH ROLLBACK IMMEDIATE;';
-                EXEC sp_executesql @SQL;
-
-                SET @SQL = 'DBCC CHECKDB (' + QUOTENAME(@Db) + ', REPAIR_REBUILD) WITH NO_INFOMSGS;';
-                EXEC sp_executesql @SQL;
-
-                SET @SQL = 'ALTER DATABASE ' + QUOTENAME(@Db) + ' SET MULTI_USER;';
-                EXEC sp_executesql @SQL;
-
-                SET @SQL = 'ALTER DATABASE ' + QUOTENAME(@Db) + ' SET ONLINE;';
-                EXEC sp_executesql @SQL;
-
-                PRINT '[auto_repair] ' + @Db + ': REPAIR_REBUILD completado. Sin perdida de datos.';
-            END TRY
-            BEGIN CATCH
-                PRINT '[auto_repair] ' + @Db + ': REPAIR_REBUILD fallo -> ' + ERROR_MESSAGE();
-
-                -- Dejarla en MULTI_USER para no bloquear un acceso manual.
+        IF @Ahora = N'ONLINE'
+        BEGIN
+            PRINT @Db + ': recuperada con SET ONLINE. Sin perdida de datos.';
+        END
+        ELSE
+        BEGIN
+            -- --------------------------------------------------
+            -- PELDAÑO 2: EMERGENCY, con reintentos.
+            -- Justo despues de un intento fallido de abrir la base
+            -- (el arranque, el SET ONLINE de arriba) SQL Server
+            -- rechaza por un instante los ALTER DATABASE sobre ella
+            -- (error 5011). Probado con 2025-CU11: el intento
+            -- siguiente, 1-2 s despues, funciona. Se reintenta 30 s.
+            -- --------------------------------------------------
+            SET @Intento = 0;
+            SET @Error = NULL;
+            WHILE @Intento < 15 AND @Ahora <> N'EMERGENCY'
+            BEGIN
+                SET @Intento += 1;
                 BEGIN TRY
-                    SET @SQL = 'ALTER DATABASE ' + QUOTENAME(@Db) + ' SET MULTI_USER;';
+                    SET @SQL = N'ALTER DATABASE ' + QUOTENAME(@Db) + N' SET EMERGENCY;';
                     EXEC sp_executesql @SQL;
                 END TRY
                 BEGIN CATCH
-                    PRINT '[auto_repair] ' + @Db + ': no se pudo devolver a MULTI_USER.';
+                    SET @Error = ERROR_MESSAGE();
+                    WAITFOR DELAY '00:00:02';
                 END CATCH
+                SELECT @Ahora = state_desc FROM sys.databases WHERE name = @Db;
+            END
 
-                PRINT '[auto_repair] !!! ' + @Db + ' SIGUE DAÑADA.';
-                PRINT '[auto_repair] !!! Recuperarla requiere REPAIR_ALLOW_DATA_LOSS, que BORRA datos.';
-                PRINT '[auto_repair] !!! Esa operacion NO se ejecuta automaticamente.';
-                PRINT '[auto_repair] !!! Para autorizarla: MSSQL_ALLOW_DATA_LOSS_REPAIR=true y redesplegar.';
-                PRINT '[auto_repair] !!! Antes de hacerlo, considera restaurar desde backup.';
-            END CATCH
-        END CATCH
+            IF @Ahora = N'EMERGENCY'
+            BEGIN
+                -- ----------------------------------------------
+                -- PELDAÑO 3: CHECKDB de diagnostico, solo lectura.
+                -- En EMERGENCY si puede abrir la base. No cambia
+                -- nada; dice si hay corrupcion y de que nivel.
+                -- ----------------------------------------------
+                PRINT @Db + ': en EMERGENCY. Ejecutando CHECKDB de diagnostico (solo lectura)...';
+                BEGIN TRY
+                    SET @SQL = N'DBCC CHECKDB (' + QUOTENAME(@Db) + N') WITH NO_INFOMSGS;';
+                    EXEC sp_executesql @SQL;
+                END TRY
+                BEGIN CATCH
+                    PRINT @Db + ': CHECKDB no pudo terminar -> ' + ERROR_MESSAGE();
+                END CATCH
+                -- Dentro de TRY, CHECKDB solo deja ver su resumen: los Msg
+                -- 89xx con el detalle por pagina no llegan al log
+                -- (comprobado en 2025-CU11 con una pagina corrompida).
+                PRINT @Db + ': fin del diagnostico. Si CHECKDB encontro errores, arriba va su resumen con el nivel minimo de reparacion;'
+                    + ' si no aparece nada, los archivos de datos estan bien y el problema esta en otra parte (por ejemplo, el log).';
+                PRINT @Db + ': el detalle por pagina no sale aqui. Para verlo: DBCC CHECKDB (' + QUOTENAME(@Db) + N') WITH NO_INFOMSGS;';
+            END
+            ELSE
+                PRINT @Db + ': no se pudo poner en EMERGENCY tras ' + CAST(@Intento AS NVARCHAR(10))
+                    + ' intentos -> ' + ISNULL(@Error, N'sin detalle');
+
+            PRINT '!!! ' + @Db + ' SIGUE DAÑADA (estado: ' + ISNULL(@Ahora, N'?') + ').';
+            PRINT '!!! En EMERGENCY se puede leer (solo sysadmin) para copiar lo que se pueda.';
+            PRINT '!!! Lo mas seguro es restaurar el ultimo backup bueno.';
+            PRINT '!!! La otra salida es REPAIR_ALLOW_DATA_LOSS, que BORRA datos y no corre sola.';
+            PRINT '!!! Para autorizarla: MSSQL_ALLOW_DATA_LOSS_REPAIR=true y redesplegar.';
+        END
 
         FETCH NEXT FROM BadDbCursor INTO @Db, @State;
     END
@@ -129,5 +173,28 @@ BEGIN
     DEALLOCATE BadDbCursor;
 END
 
-PRINT '[auto_repair] === Revision terminada ===';
+-- ----------------------------------------------------------
+-- Avisos de estados que la escalera no toca, para que no pasen
+-- inadvertidos. Una base OFFLINE suele estarlo a proposito, pero
+-- tambien puede venir de una reparacion destructiva cortada a
+-- mitad de la copia. Una en SINGLE_USER, de un repair cortado.
+-- ----------------------------------------------------------
+DECLARE @Aviso NVARCHAR(MAX);
+
+SELECT @Aviso = STRING_AGG(CONVERT(NVARCHAR(MAX), QUOTENAME(name)), N', ')
+FROM sys.databases WHERE database_id > 4 AND state_desc = 'OFFLINE';
+IF @Aviso IS NOT NULL
+BEGIN
+    PRINT 'Aviso: base(s) OFFLINE: ' + @Aviso + '. No se tocan (suele ser a proposito).';
+    PRINT 'Aviso: si no lo es: ALTER DATABASE <base> SET ONLINE, y si no abre, SET EMERGENCY.';
+END
+
+SET @Aviso = NULL;
+SELECT @Aviso = STRING_AGG(CONVERT(NVARCHAR(MAX), QUOTENAME(name)), N', ')
+FROM sys.databases WHERE database_id > 4 AND user_access_desc = 'SINGLE_USER';
+IF @Aviso IS NOT NULL
+    PRINT 'Aviso: base(s) en SINGLE_USER: ' + @Aviso
+        + '. Si quedo asi por una reparacion cortada: ALTER DATABASE <base> SET MULTI_USER.';
+
+PRINT '=== Revision terminada ===';
 GO

@@ -1,104 +1,87 @@
 -- ==========================================================
--- REPARACION DESTRUCTIVA - ULTIMO RECURSO
+-- REPARACION DESTRUCTIVA DE UNA BASE - ULTIMO RECURSO
 -- ==========================================================
 -- Este script BORRA DATOS. Desasigna paginas corruptas para
 -- devolver consistencia a la base. Lo que habia en esas paginas
 -- se pierde y no se puede recuperar.
 --
--- Solo se ejecuta si MSSQL_ALLOW_DATA_LOSS_REPAIR=true.
--- El entrypoint no lo invoca en ningun otro caso.
---
--- ANTES de correrlo, evalua restaurar desde un backup sano.
+-- ANTES de autorizarlo, evalua restaurar desde un backup sano.
 -- Un backup de ayer casi siempre es mejor que una base "reparada"
 -- a la que le faltan filas que nadie sabe cuales eran.
 --
--- Este script SI hace una copia previa (COPY_ONLY + CONTINUE_AFTER_ERROR)
--- para que quede un archivo con los datos ANTES de la destruccion.
+-- No se ejecuta solo. Lo invoca el entrypoint (reparar_con_perdida),
+-- una vez por base, SOLO si MSSQL_ALLOW_DATA_LOSS_REPAIR=true y SOLO
+-- despues de haber copiado en frio y verificado los archivos de la
+-- base en /var/opt/mssql/backup/PRE_REPAIR_<id>_<base>_<fecha>/.
+-- La copia se hace con archivos y no con BACKUP DATABASE porque
+-- SQL Server no permite BACKUP en EMERGENCY (error 3033), y una base
+-- dañada no se abre de otro modo.
+--
+-- Recibe la base por su database_id en la variable de sqlcmd DBID
+-- (sqlcmd -v DBID=7). El entrypoint comprueba que sea un numero.
+-- Los mensajes no llevan prefijo: el entrypoint antepone "[dataloss]".
 -- ==========================================================
 SET NOCOUNT ON;
-GO
 
-SET NOCOUNT ON;
+DECLARE @Id INT = $(DBID);
+DECLARE @Db SYSNAME = DB_NAME(@Id), @Estado NVARCHAR(60), @SQL NVARCHAR(MAX);
 
-PRINT '[dataloss] ############################################################';
-PRINT '[dataloss] REPARACION DESTRUCTIVA AUTORIZADA POR VARIABLE DE ENTORNO';
-PRINT '[dataloss] Se perderan los datos de las paginas corruptas.';
-PRINT '[dataloss] ############################################################';
+SELECT @Estado = state_desc FROM sys.databases WHERE database_id = @Id;
 
-DECLARE @Db SYSNAME, @SQL NVARCHAR(MAX), @BackupFile NVARCHAR(500);
-DECLARE @Stamp NVARCHAR(30) = REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(19), GETDATE(), 126), '-', ''), ':', ''), 'T', '_');
-
-DECLARE BadDbCursor CURSOR LOCAL FAST_FORWARD FOR
-    SELECT name FROM sys.databases
-    WHERE state_desc <> 'ONLINE' AND database_id > 4;
-
-OPEN BadDbCursor;
-FETCH NEXT FROM BadDbCursor INTO @Db;
-
-WHILE @@FETCH_STATUS = 0
+IF @Db IS NULL OR @Id <= 4
 BEGIN
-    PRINT '[dataloss] --- Procesando ' + @Db + ' ---';
-
-    -- ------------------------------------------------------
-    -- PASO 1: copia forense ANTES de destruir nada.
-    -- CONTINUE_AFTER_ERROR permite respaldar una base dañada.
-    -- El archivo resultante conserva los datos que el repair
-    -- esta a punto de borrar; un especialista puede extraerlos.
-    -- ------------------------------------------------------
-    SET @BackupFile = '/var/opt/mssql/backup/PRE_REPAIR_' + @Db + '_' + @Stamp + '.bak';
-
-    BEGIN TRY
-        PRINT '[dataloss] ' + @Db + ': copia forense en ' + @BackupFile;
-        SET @SQL = 'BACKUP DATABASE ' + QUOTENAME(@Db)
-                 + ' TO DISK = ''' + @BackupFile + ''''
-                 + ' WITH COPY_ONLY, CONTINUE_AFTER_ERROR, INIT, COMPRESSION;';
-        EXEC sp_executesql @SQL;
-        PRINT '[dataloss] ' + @Db + ': copia forense OK.';
-    END TRY
-    BEGIN CATCH
-        PRINT '[dataloss] ' + @Db + ': la copia forense FALLO -> ' + ERROR_MESSAGE();
-        PRINT '[dataloss] ' + @Db + ': se continua igualmente porque la reparacion fue autorizada.';
-    END CATCH
-
-    -- ------------------------------------------------------
-    -- PASO 2: reparacion destructiva.
-    -- ------------------------------------------------------
-    BEGIN TRY
-        SET @SQL = 'ALTER DATABASE ' + QUOTENAME(@Db) + ' SET EMERGENCY;';
-        EXEC sp_executesql @SQL;
-
-        SET @SQL = 'ALTER DATABASE ' + QUOTENAME(@Db) + ' SET SINGLE_USER WITH ROLLBACK IMMEDIATE;';
-        EXEC sp_executesql @SQL;
-
-        PRINT '[dataloss] ' + @Db + ': ejecutando REPAIR_ALLOW_DATA_LOSS...';
-        SET @SQL = 'DBCC CHECKDB (' + QUOTENAME(@Db) + ', REPAIR_ALLOW_DATA_LOSS) WITH NO_INFOMSGS;';
-        EXEC sp_executesql @SQL;
-
-        SET @SQL = 'ALTER DATABASE ' + QUOTENAME(@Db) + ' SET MULTI_USER;';
-        EXEC sp_executesql @SQL;
-
-        SET @SQL = 'ALTER DATABASE ' + QUOTENAME(@Db) + ' SET ONLINE;';
-        EXEC sp_executesql @SQL;
-
-        PRINT '[dataloss] ' + @Db + ': reparada. REVISA INTEGRIDAD Y CONTEOS DE FILAS.';
-        PRINT '[dataloss] ' + @Db + ': apaga MSSQL_ALLOW_DATA_LOSS_REPAIR ahora que termino.';
-    END TRY
-    BEGIN CATCH
-        PRINT '[dataloss] ' + @Db + ': la reparacion FALLO -> ' + ERROR_MESSAGE();
-        BEGIN TRY
-            SET @SQL = 'ALTER DATABASE ' + QUOTENAME(@Db) + ' SET MULTI_USER;';
-            EXEC sp_executesql @SQL;
-        END TRY
-        BEGIN CATCH
-            PRINT '[dataloss] ' + @Db + ': no se pudo devolver a MULTI_USER.';
-        END CATCH
-    END CATCH
-
-    FETCH NEXT FROM BadDbCursor INTO @Db;
+    PRINT 'database_id ' + CAST(@Id AS NVARCHAR(10)) + ' no es una base de usuario. Nada que hacer.';
+    RETURN;
 END
 
-CLOSE BadDbCursor;
-DEALLOCATE BadDbCursor;
+-- REPAIR_ALLOW_DATA_LOSS sobre una base que no abre necesita EMERGENCY.
+-- El entrypoint la deja asi tras la copia; si no lo esta, no se toca.
+IF @Estado <> N'EMERGENCY'
+BEGIN
+    PRINT '!!! ' + @Db + ': esta en ' + @Estado + ', no en EMERGENCY. No se repara.';
+    RETURN;
+END
 
-PRINT '[dataloss] === Terminado. Apaga MSSQL_ALLOW_DATA_LOSS_REPAIR. ===';
+BEGIN TRY
+    SET @SQL = N'ALTER DATABASE ' + QUOTENAME(@Db) + N' SET SINGLE_USER WITH ROLLBACK IMMEDIATE;';
+    EXEC sp_executesql @SQL;
+
+    PRINT @Db + ': ejecutando REPAIR_ALLOW_DATA_LOSS...';
+    SET @SQL = N'DBCC CHECKDB (' + QUOTENAME(@Db) + N', REPAIR_ALLOW_DATA_LOSS) WITH NO_INFOMSGS;';
+    EXEC sp_executesql @SQL;
+
+    SET @SQL = N'ALTER DATABASE ' + QUOTENAME(@Db) + N' SET MULTI_USER;';
+    EXEC sp_executesql @SQL;
+
+    SET @SQL = N'ALTER DATABASE ' + QUOTENAME(@Db) + N' SET ONLINE;';
+    EXEC sp_executesql @SQL;
+END TRY
+BEGIN CATCH
+    PRINT @Db + ': la reparacion FALLO -> ' + ERROR_MESSAGE();
+    BEGIN TRY
+        SET @SQL = N'ALTER DATABASE ' + QUOTENAME(@Db) + N' SET MULTI_USER;';
+        EXEC sp_executesql @SQL;
+    END TRY
+    BEGIN CATCH
+        PRINT @Db + ': no se pudo devolver a MULTI_USER.';
+    END CATCH
+END CATCH
+
+-- El resultado se decide por el estado final, no por los mensajes:
+-- el repair avisa (por ejemplo, que rehizo el log) aunque termine bien.
+SELECT @Estado = state_desc FROM sys.databases WHERE database_id = @Id;
+IF @Estado = N'ONLINE'
+BEGIN
+    PRINT @Db + ': reparada y ONLINE. REVISA CONTEOS DE FILAS: lo que borro el repair no avisa.';
+    PRINT @Db + ': si el log se rehizo, la cadena de backups se rompio: haz un backup completo nuevo.';
+    -- ONLINE no garantiza integridad: el repair puede dejar errores que no
+    -- supo arreglar. Va sin TRY/CATCH y al final para que el log muestre
+    -- todos los mensajes de CHECKDB, no solo el primero.
+    PRINT @Db + ': CHECKDB de comprobacion (solo lectura). Si no aparece ningun Msg debajo, la base quedo consistente.';
+    SET @SQL = N'DBCC CHECKDB (' + QUOTENAME(@Db) + N') WITH NO_INFOMSGS;';
+    EXEC sp_executesql @SQL;
+    PRINT @Db + ': CHECKDB de comprobacion terminado.';
+END
+ELSE
+    PRINT '!!! ' + @Db + ': sigue en ' + @Estado + ' tras el intento de reparacion.';
 GO

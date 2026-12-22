@@ -38,7 +38,7 @@ SQL Server 2025 tiene **un bug abierto de Microsoft** que hace que el contenedor
 
 ### El problema
 
-[Issue #954](https://github.com/microsoft/mssql-docker/issues/954) del repositorio oficial, reportado en marzo de 2026 y sin corregir:
+[Issue #951](https://github.com/microsoft/mssql-docker/issues/951) del repositorio oficial, sin corregir (el [#954](https://github.com/microsoft/mssql-docker/issues/954) se cerró como duplicado):
 
 ```text
 Reason: 0x00000004
@@ -49,7 +49,7 @@ Processors: 45
 
 En castellano: SQL Server 2025 da por hecho que el número de procesadores que ve encaja perfectamente en la topología del servidor. Si no encaja — por ejemplo, si ve 45 CPUs — **crashea antes de llegar a funcionar**.
 
-Confirmado en las versiones RTM, CU1 y CU2. **SQL Server 2022 no tiene este problema.**
+Reportado en las versiones RTM, CU1 y CU2, y el issue sigue abierto. **SQL Server 2022 no tiene este problema.**
 
 ### Cómo lo resuelve esta plantilla
 
@@ -58,8 +58,8 @@ El arreglo oficial de Microsoft es arrancar Docker con `--cpuset-cpus`, pero **R
 Esta plantilla lo resuelve desde dentro del contenedor con `taskset`, que limita el proceso a un número de CPUs que siempre encaja (1, 2, 4, 8...). En los logs verás:
 
 ```text
-CPU: el nodo expone 32 procesadores; fijando afinidad a 4 (0-3).
-CPU: esto evita el crash de SQLPAL (microsoft/mssql-docker#954).
+CPU: el contenedor puede usar 32 procesadores; fijando afinidad a 4 (0,1,2,3).
+CPU: esto evita el crash de SQLPAL (microsoft/mssql-docker#951).
 ```
 
 Se controla con la variable `MSSQL_MAX_CPUS` (por defecto `4`).
@@ -78,7 +78,7 @@ Baja `MSSQL_MAX_CPUS` a `2`, y si sigue, a `1`. El contenedor te lo dice en los 
 
 La plantilla de SQL Server 2022 se ancla a **Ubuntu 20.04** a propósito, porque las imágenes sobre Ubuntu 22.04 tienen un bug de I/O que revienta contra el almacenamiento de Railway.
 
-**Para SQL Server 2025 no existe imagen sobre Ubuntu 20.04.** Solo 22.04 y 24.04. Esta plantilla usa las mitigaciones documentadas (`writethrough`, `alternateosync`, traceflags 3979 y 1800), pero no hay garantía.
+**Para SQL Server 2025 no existe imagen sobre Ubuntu 20.04.** Solo 22.04 y 24.04. Esta plantilla aplica la configuración que Microsoft recomienda para discos sin FUA (*Forced Unit Access*), que es el caso de Railway: `writethrough = 1`, `alternatewritethrough = 1` y **sin** el traceflag 3979, que solo es para discos con FUA comprobado. Aun así, no hay garantía.
 
 ### 👉 Qué significa esto en la práctica
 
@@ -182,11 +182,11 @@ En **Deploy Logs** deberías ver:
 ```text
 Arrancando contenedor de SQL Server 2025...
 Configurando permisos del volumen...
-CPU: el nodo expone 32 procesadores; fijando afinidad a 4 (0-3).
-CPU: esto evita el crash de SQLPAL (microsoft/mssql-docker#954).
+CPU: el contenedor puede usar 32 procesadores; fijando afinidad a 4 (0,1,2,3).
+CPU: esto evita el crash de SQLPAL (microsoft/mssql-docker#951).
 Iniciando SQL Server...
 Ejecutando auto-reparacion no destructiva...
-[auto_repair] Todas las bases de usuario estan ONLINE. Nada que hacer.
+[auto_repair] Ninguna base de usuario dañada. Nada que hacer.
 Motor de base de datos listo.
 Limpieza automatica de logs iniciada (cada 24 h).
 Backup diario programado (23:40 hora local).
@@ -226,29 +226,31 @@ Servidor: `tu-host.proxy.rlwy.net,38350`, y en la cadena de conexión añade `Tr
 
 ### Qué hace
 
-Cada día, por cada base:
+Cada día, por cada base ONLINE (las tuyas y también `master`, `model` y `msdb`, que guardan logins, configuración y trabajos del Agente; solo se excluye `tempdb`):
 
 1. Respalda comprimido (ocupa ~5 veces menos)
 2. **Verifica** que el archivo sea válido
 3. Lo sube a Cloudflare R2
 4. Borra la copia local **solo si la subida se confirmó**
-5. Elimina de R2 lo más viejo que los días configurados
+5. Elimina de R2 los `.bak` más viejos que los días configurados (solo los que están dentro de una carpeta por base, que es como los deja el script)
 
 Si algo falla, el archivo se queda en el volumen y el error sale en los logs. **Nunca borra algo que no llegó a destino.**
+
+**Si la base estuvo apagada a la hora del backup** (por ejemplo, con el apagado nocturno), al volver a arrancar el script mira cuándo fue el último backup bueno. Si tiene más de `BACKUP_MAX_AGE_HOURS` (24 h por defecto), respalda a los `BACKUP_CATCHUP_DELAY_MIN` minutos (5 por defecto) sin esperar a la hora programada.
 
 ### Configurarlo
 
 **A) Crear el bucket**
 
 1. [dash.cloudflare.com](https://dash.cloudflare.com) → **R2 Object Storage**
-2. **Create bucket** → ponle un nombre, ej. `mis-backups-sql`
+2. **Create bucket** → ponle un nombre, ej. `mis-backups-sql`. **Úsalo solo para estos backups:** la retención borra los `.bak` viejos que encuentre en él.
 
 **B) Copiar tu Account ID**
 
 Mira la barra de direcciones del navegador estando en R2:
 
 ```text
-dash.cloudflare.com/5a439b04d2defeef988bd221415bf1b4/r2/overview
+dash.cloudflare.com/0123456789abcdef0123456789abcdef/r2/overview
                     └──────── esto es tu Account ID ────────┘
 ```
 
@@ -278,12 +280,18 @@ Cloudflare muestra **dos valores**: un **Access Key ID** (~32 caracteres) y un *
 | `BACKUP_HOUR` | `23` |
 | `BACKUP_MINUTE` | `40` |
 | `BACKUP_RETENTION_DAYS` | `30` |
+| `BACKUP_MAX_AGE_HOURS` | `24` *(opcional)* |
+| `BACKUP_CATCHUP_DELAY_MIN` | `5` *(opcional)* |
 
-**Si no pones las credenciales**, el backup se hace igual pero se queda en el volumen y avisa:
+`R2_BUCKET` es obligatoria para subir a R2: sin ella el backup se queda en local aunque pongas las credenciales.
+
+**Si no pones las credenciales o el bucket**, el backup se hace igual pero se queda en el volumen y avisa:
 
 ```text
 [backup-r2] AVISO: faltan credenciales de R2. Los backups se haran SOLO en local.
 ```
+
+> ⚠️ Un backup que solo está en el volumen no te protege si pierdes el volumen: vive en el mismo disco que la base.
 
 ### Restaurar
 
@@ -369,6 +377,14 @@ Si el backup corre a las 23:40 y el cron apaga a las 23:45, **el backup se corta
 01:00  apaga        ← 1h20 de margen
 ```
 
+Si prefieres apagar antes de las 23:40, no pasa nada grave: al encender, el script ve que el último backup tiene más de 24 h y respalda a los 5 minutos. Pero lo más limpio es poner `BACKUP_HOUR` dentro del horario encendido.
+
+### ⚠️ Dale tiempo a Railway para apagar limpio
+
+Cuando el cron cambia `MSSQL_SUSPEND`, Railway redespliega: manda SIGTERM al contenedor y, pasado su **tiempo de drenado**, lo mata con SIGKILL. Si lo mata antes de que SQL Server termine su `SHUTDOWN`, el siguiente arranque hace *crash recovery* de cada base.
+
+Crea la variable `RAILWAY_DEPLOYMENT_DRAINING_SECONDS=120` (o súbelo en **Settings** → *Deployment teardown*). Debe ser mayor que `MSSQL_SHUTDOWN_TIMEOUT` (90 s) más un margen. Si falta o se queda corta, el contenedor lo avisa en los logs al arrancar.
+
 ---
 
 ## 📋 Variables
@@ -395,7 +411,9 @@ Si el backup corre a las 23:40 y el cron apaga a las 23:45, **el backup se corta
 | `MSSQL_PID` | `Developer` | Edición. Lee el [aviso de licencia](#️-aviso-sobre-la-licencia). |
 | `MSSQL_COLLATION` | `Modern_Spanish_CI_AS` | Cómo ordena y compara texto. Correcta para español. |
 | `MSSQL_SUSPEND` | `false` | `true` deja la base dormida. La maneja el cron. |
-| `MSSQL_SHUTDOWN_TIMEOUT` | `20` | Segundos de espera al apagar antes de forzar. Súbelo si tus bases son grandes. |
+| `MSSQL_SHUTDOWN_TIMEOUT` | `90` | Segundos de espera al apagar antes de forzar. Debe ser menor que `RAILWAY_DEPLOYMENT_DRAINING_SECONDS`. |
+| `RAILWAY_DEPLOYMENT_DRAINING_SECONDS` | *(de Railway)* | Segundos que Railway espera entre SIGTERM y SIGKILL. **Ponla en `120`** para que el apagado sea limpio. |
+| `MSSQL_MODEL_RECOVERY` | `SIMPLE` | Modo de recuperación de `model`, es decir, de las bases nuevas. Con `FULL` el log crece sin parar si no haces backups de log, y esta plantilla solo hace backups completos. |
 
 ### La que NO debes poner
 
@@ -409,25 +427,43 @@ Si el backup corre a las 23:40 y el cron apaga a las 23:45, **el backup se corta
 
 ### Si una base queda dañada (`SUSPECT`)
 
-El contenedor intenta arreglarla **sin borrar nada**, en tres intentos:
+Solo se tocan las bases en `SUSPECT`, `RECOVERY_PENDING` o `EMERGENCY`. Las que están en `RECOVERING` (recuperándose solas tras un apagado brusco) se esperan hasta 5 minutos y no se tocan; las `OFFLINE` o `RESTORING` tampoco, porque suelen estar así a propósito.
 
-| # | Qué prueba | ¿Puede perder datos? |
+El contenedor intenta arreglarla **sin borrar nada**, en tres pasos:
+
+| # | Qué hace | ¿Puede perder datos? |
 |---|---|---|
 | 1 | Volver a ponerla en línea | ❌ No |
-| 2 | Revisarla en modo solo lectura | ❌ No |
-| 3 | Reconstruir índices (`REPAIR_REBUILD`) | ❌ No |
+| 2 | Si no abre, pasarla a `EMERGENCY`: queda legible (solo lectura, solo para `sysadmin`) | ❌ No |
+| 3 | Revisarla con `CHECKDB` en modo solo lectura y decirte qué nivel de reparación haría falta (el log muestra el resumen; el detalle por página lo ves corriendo tú el mismo `CHECKDB`) | ❌ No |
 
-En Railway la causa más común **no es corrupción real**, sino que el disco tardó en montarse. El intento 1 resuelve ese caso.
+En Railway la causa más común **no es corrupción real**, sino que el disco tardó en montarse. El paso 1 resuelve ese caso. Una base que quedó en `EMERGENCY` vuelve a intentar el paso 1 en cada arranque, así que se recupera sola si la causa desaparece.
 
-**Si los tres fallan, se detiene ahí y te avisa.** No hace nada más.
+**Si la base sigue dañada, se detiene ahí y te avisa.** No hace nada más. No intenta `REPAIR_REBUILD`: SQL Server no lo permite en `EMERGENCY`, y una base dañada no se abre de otro modo.
+
+En cada arranque el log también avisa de las bases `OFFLINE` y de las que quedaron en `SINGLE_USER`, con el comando para devolverlas a la normalidad.
 
 ### El botón rojo
 
-Existe un cuarto nivel, `REPAIR_ALLOW_DATA_LOSS`, que arregla la base **borrando las partes dañadas**. **Nunca se ejecuta solo.** Requiere crear `MSSQL_ALLOW_DATA_LOSS_REPAIR=true`.
+Existe otro nivel, `REPAIR_ALLOW_DATA_LOSS`, que arregla la base **borrando las partes dañadas**. **Nunca se ejecuta solo.** Requiere crear `MSSQL_ALLOW_DATA_LOSS_REPAIR=true`.
 
 Antes de usarlo, **intenta restaurar un backup**. Un backup de ayer casi siempre es mejor que una base reparada a la que le faltan filas que nadie sabe cuáles eran.
 
-Si aun así lo usas, el script hace una copia del archivo dañado antes de tocarlo.
+Si aun así lo usas, antes de tocar cada base el contenedor la pone `OFFLINE`, copia sus archivos (`.mdf`, `.ndf`, `.ldf`) a `/var/opt/mssql/backup/PRE_REPAIR_<id>_<base>_<fecha>/` y compara cada copia byte a byte. **Si la copia no se puede hacer completa, no repara esa base**: sin copia, lo que se borre se perdería para siempre. Eso pasa cuando:
+
+- no hay espacio para la copia más un margen (el 10 % de la copia, mínimo 1 GiB);
+- falta un archivo de datos (`.mdf` o `.ndf`);
+- la base tiene archivos que no son archivos comunes, como los de FILESTREAM o In-Memory OLTP: esas bases se reparan a mano.
+
+Solo se acepta que falte el archivo de log (`.ldf`), porque la reparación lo vuelve a crear; `ARCHIVOS.txt`, dentro de la carpeta, lo deja anotado. La copia es de archivos y no un `BACKUP` porque SQL Server no permite hacer backup de una base en `EMERGENCY`. Después de reparar, un `CHECKDB` de solo lectura comprueba el resultado: si en el log no aparece ningún `Msg` debajo, la base quedó consistente.
+
+Ten en cuenta:
+
+- **Apaga la variable en cuanto termine.** Mientras siga activa, el proceso corre en cada arranque. Acepta `true` o `1`.
+- **No se repite.** Si ya hay una copia completa de esa base (con el archivo `COPIA_OK`), no vuelve a copiar ni a reparar, aunque la reparación anterior haya fallado. Para reintentar, mueve o borra esa carpeta y redespliega.
+- **Si el contenedor se corta a mitad de la copia** (un redeploy, por ejemplo al cambiar una variable), la base puede quedar `OFFLINE`. El arranque siguiente la devuelve a `EMERGENCY` y borra la copia incompleta.
+- **Las copias están en el mismo volumen que la base.** Protegen de la reparación, no de perder el volumen: para eso están los backups en R2.
+- **No se borran solas.** Cuando confirmes que la base reparada está bien, bórralas a mano para recuperar el espacio. Si el log se rehízo durante la reparación, la cadena de backups se rompió: haz un backup completo nuevo.
 
 ---
 
@@ -462,7 +498,7 @@ Aparece si intentas `BACKUP TO URL` nativo contra R2. Ese camino no funciona; us
 
 ### «El disco se llena»
 
-Verifica en los logs que aparezca `Limpieza automatica de logs iniciada`. Si tienes bases en recuperación `FULL` sin backups de log, el log crece sin parar:
+Verifica en los logs que aparezca `Limpieza automatica de logs iniciada`. Las bases nuevas nacen en `SIMPLE` (ver `MSSQL_MODEL_RECOVERY`), pero si tienes bases en recuperación `FULL` sin backups de log, el log crece sin parar. El backup diario te avisa de cuáles son. Para pasarlas a `SIMPLE`:
 
 ```sql
 ALTER DATABASE [MiBase] SET RECOVERY SIMPLE;
@@ -476,9 +512,10 @@ ALTER DATABASE [MiBase] SET RECOVERY SIMPLE;
 
 ```text
 .
-├── Dockerfile                          # Imagen 2025-CU4 con mitigación de CPU
+├── Dockerfile                          # Imagen 2025-CU11 con mitigación de CPU
 └── scripts/
     ├── entrypoint.sh                   # taskset, apagado limpio, tareas de fondo
+    ├── fix_volume_perms.sh             # Permisos del volumen (único comando con sudo)
     ├── auto_repair.sql                 # Escalera de reparación NO destructiva
     ├── auto_repair_dataloss.sql        # Reparación destructiva (tras variable)
     ├── backup_to_r2.sh                 # Backup diario comprimido y verificado
@@ -489,7 +526,7 @@ ALTER DATABASE [MiBase] SET RECOVERY SIMPLE;
 
 | | 2022 | 2025 |
 |---|---|---|
-| Imagen | `2022-CU23-ubuntu-20.04` | `2025-CU4-ubuntu-24.04` |
+| Imagen | `2022-CU23-ubuntu-20.04` | `2025-CU11-ubuntu-24.04` |
 | Bug de I/O de sqlpal | Evitado con Ubuntu 20.04 | **Sin escape** — solo mitigaciones |
 | Bug de topología de CPU | No aplica | Mitigado con `taskset` |
 | Estabilidad | Probado en producción | **A validar** |
@@ -501,7 +538,11 @@ ALTER DATABASE [MiBase] SET RECOVERY SIMPLE;
 - Se reinstala `ca-certificates` en el build: el bundle queda congelado en la fecha del tag y uno viejo rompe los handshakes TLS.
 - Los backups usan `rclone` y no `BACKUP TO URL`, porque el conector S3 de SQL Server falla contra R2 con `1359` sin más detalle.
 - La memoria se controla **solo** desde `MSSQL_MEMORY_LIMIT_MB`. No la fijes también por `sp_configure`: dos fuentes de verdad crean una ventana en la que SQL pide más RAM de la disponible y muere por OOM.
-- Traceflags: `3979` (I/O), `1800` (sector 4K), `3226`, `1706`, `2505`, `3023`, `3656`.
+- Disco: `writethrough = 1` y `alternatewritethrough = 1`, **sin** traceflag `3979`, que es la configuración que Microsoft indica para discos sin FUA.
+- Core dumps desactivados en `mssql.conf` (`coredump.disablecoredump`): un crash con dumps activos puede llenar el volumen.
+- Traceflags: `1800` (sector 4K), `3226` (no anota cada backup en el errorlog), `3023` (backups con CHECKSUM), y `1706` y `2505`, heredados de la plantilla 2022 y pendientes de revisar. Se quitó `3656`, que es de depuración.
+- `sudo` solo permite ejecutar `fix_volume_perms.sh`, sin argumentos. Antes permitía `chown` y `chmod` libres, lo que equivalía a dar root.
+- `rclone` va con versión fija y se verifica su SHA256 en el build.
 
 ### Facturación en Railway
 
@@ -512,8 +553,9 @@ ALTER DATABASE [MiBase] SET RECOVERY SIMPLE;
 
 ## 🔗 Referencias
 
-- [mssql-docker#954 — crash de topología de CPU](https://github.com/microsoft/mssql-docker/issues/954)
-- [mssql-docker#951 — issue de seguimiento](https://github.com/microsoft/mssql-docker/issues/951)
+- [mssql-docker#951 — crash de topología de CPU (abierto)](https://github.com/microsoft/mssql-docker/issues/951)
+- [mssql-docker#954 — duplicado del anterior (cerrado)](https://github.com/microsoft/mssql-docker/issues/954)
+- [SQL Server en Linux — FUA y configuración de I/O](https://learn.microsoft.com/es-es/sql/linux/configure/performance-best-practices-operating-system)
 - [SQL Server en Docker — documentación oficial](https://learn.microsoft.com/es-es/sql/linux/sql-server-linux-docker-container-deployment)
 - [Tags disponibles en Microsoft Container Registry](https://mcr.microsoft.com/en-us/artifact/mar/mssql/server/tags)
 - [Railway — documentación](https://docs.railway.app)
