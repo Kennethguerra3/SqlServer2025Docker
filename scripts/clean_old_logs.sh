@@ -30,20 +30,24 @@ clean_once() {
     # --- Logs, trazas y dumps ---
     for DIR in "$LOG_DIR" "$ROOT_LOG_DIR"; do
         [ -d "$DIR" ] || continue
-        for EXT in log trc txt dmp; do
+        for EXT in log trc txt dmp mdmp; do
             find "$DIR" -type f -name "*.${EXT}" -mtime "+${DAYS}" -delete 2>/dev/null
         done
+        # Volcados de memoria de Linux (core.sqlservr.*). El entrypoint los
+        # desactiva, pero si alguno se cuela no debe quedarse para siempre.
+        find "$DIR" -type f -name "core.*" -mtime "+${DAYS}" -delete 2>/dev/null
     done
 
     # --- Backups ---
-    # Se excluyen los PRE_REPAIR_*: son la copia forense que toma
-    # auto_repair_dataloss.sql antes de destruir paginas. Borrarlos
-    # automaticamente eliminaria la unica copia de esos datos.
+    # Solo la raiz de la carpeta (-maxdepth 1), que es donde backup_to_r2.sh
+    # deja los .bak. Asi nunca entra en las carpetas PRE_REPAIR_* (los
+    # .mdf/.ndf/.ldf que el entrypoint copia antes de un
+    # REPAIR_ALLOW_DATA_LOSS): son la unica copia de lo que el repair borro,
+    # y 'cp -p' conserva su fecha vieja, asi que un -mtime las alcanzaria.
     if [ -d "$BACKUP_DIR" ]; then
-        find "$BACKUP_DIR" -type f -name "*.bak" \
-            ! -name "PRE_REPAIR_*" \
+        find "$BACKUP_DIR" -maxdepth 1 -type f -name "*.bak" \
             -mtime "+${BACKUP_DAYS}" -delete 2>/dev/null
-        find "$BACKUP_DIR" -type f -name "*.trn" \
+        find "$BACKUP_DIR" -maxdepth 1 -type f -name "*.trn" \
             -mtime "+${BACKUP_DAYS}" -delete 2>/dev/null
     fi
 
