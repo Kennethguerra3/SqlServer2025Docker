@@ -8,3 +8,6 @@
 # Archivos de entorno local (nunca incluir en la imagen)
 .env
 .env.*
+
+# Logs locales
+logs/

@@ -1,0 +1,4 @@
+# Los scripts corren dentro de Linux: con CRLF fallan ("bash\r: not found").
+*.sh       text eol=lf
+*.sql      text eol=lf
+Dockerfile text eol=lf
